@@ -1,0 +1,187 @@
+/* Wi-Fi Continuous Scan Example - 修正編譯錯誤版本 */
+
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/task.h"
+#include "esp_wifi.h"
+#include "esp_log.h"
+#include "esp_event.h"
+#include "nvs_flash.h"
+#include "esp_timer.h"
+
+#define DEFAULT_SCAN_LIST_SIZE  50      // 可顯示最多 50 筆 AP
+#define SCAN_INTERVAL_MS        10000   // 掃描間隔：10 秒
+
+#ifdef CONFIG_EXAMPLE_USE_SCAN_CHANNEL_BITMAP
+#define USE_CHANNEL_BITMAP 1
+#define CHANNEL_LIST_SIZE 3
+static uint8_t channel_list[CHANNEL_LIST_SIZE] = {1, 6, 11};
+#endif /*CONFIG_EXAMPLE_USE_SCAN_CHANNEL_BITMAP*/
+
+static const char *TAG = "scan";
+
+// 全域 timer handle
+static esp_timer_handle_t scan_timer = NULL;
+
+// 前向宣告（forward declaration），確保 handler 能看到這個函式
+static void scan_timer_callback(void *arg);
+
+static void print_auth_mode(int authmode)
+{
+    switch (authmode) {
+    case WIFI_AUTH_OPEN:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_OPEN");
+        break;
+    case WIFI_AUTH_OWE:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_OWE");
+        break;
+    case WIFI_AUTH_WEP:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_WEP");
+        break;
+    case WIFI_AUTH_WPA_PSK:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_WPA_PSK");
+        break;
+    case WIFI_AUTH_WPA2_PSK:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_WPA2_PSK");
+        break;
+    case WIFI_AUTH_WPA_WPA2_PSK:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_WPA_WPA2_PSK");
+        break;
+    case WIFI_AUTH_ENTERPRISE:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_ENTERPRISE");
+        break;
+    case WIFI_AUTH_WPA3_PSK:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_WPA3_PSK");
+        break;
+    case WIFI_AUTH_WPA2_WPA3_PSK:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_WPA2_WPA3_PSK");
+        break;
+    case WIFI_AUTH_WPA3_ENTERPRISE:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_WPA3_ENTERPRISE");
+        break;
+    case WIFI_AUTH_WPA2_WPA3_ENTERPRISE:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_WPA2_WPA3_ENTERPRISE");
+        break;
+    case WIFI_AUTH_WPA3_ENT_192:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_WPA3_ENT_192");
+        break;
+    default:
+        ESP_LOGI(TAG, "Authmode \tWIFI_AUTH_UNKNOWN");
+        break;
+    }
+}
+
+#ifdef USE_CHANNEL_BITMAP
+static void array_2_channel_bitmap(const uint8_t channel_list[], const uint8_t channel_list_size, wifi_scan_config_t *scan_config) {
+    for(uint8_t i = 0; i < channel_list_size; i++) {
+        uint8_t channel = channel_list[i];
+        scan_config->channel_bitmap.ghz_2_channels |= (1 << channel);
+    }
+}
+#endif /*USE_CHANNEL_BITMAP*/
+
+// Timer 回調函式（移到前面）
+static void scan_timer_callback(void *arg)
+{
+    ESP_LOGI(TAG, "Starting new scan...");
+    
+    wifi_scan_config_t scan_config = {
+        .ssid = NULL,
+        .bssid = NULL,
+        .channel = 0,
+        .show_hidden = true,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+    };
+    
+#ifdef USE_CHANNEL_BITMAP
+    array_2_channel_bitmap(channel_list, CHANNEL_LIST_SIZE, &scan_config);
+#endif
+
+    esp_err_t err = esp_wifi_scan_start(&scan_config, false);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_scan_start failed: %s (0x%x)", esp_err_to_name(err), err);
+    } else {
+        ESP_LOGI(TAG, "Scan request sent successfully");
+    }
+}
+
+// 事件處理器
+static void wifi_event_handler(void* arg, esp_event_base_t event_base,
+                               int32_t event_id, void* event_data)
+{
+    if (event_base == WIFI_EVENT) {
+        if (event_id == WIFI_EVENT_STA_START) {
+            ESP_LOGI(TAG, "Wi-Fi STA started! Starting periodic scan timer...");
+            
+            // 啟動 timer（每 10 秒掃一次）
+            ESP_ERROR_CHECK(esp_timer_start_periodic(scan_timer, SCAN_INTERVAL_MS * 1000ULL));
+            
+            // 立即第一次掃描
+            scan_timer_callback(NULL);
+        }
+        else if (event_id == WIFI_EVENT_SCAN_DONE) {
+            uint16_t number = DEFAULT_SCAN_LIST_SIZE;
+            wifi_ap_record_t ap_info[DEFAULT_SCAN_LIST_SIZE];
+            uint16_t ap_count = 0;
+
+            memset(ap_info, 0, sizeof(ap_info));
+
+            ESP_ERROR_CHECK(esp_wifi_scan_get_ap_num(&ap_count));
+            ESP_ERROR_CHECK(esp_wifi_scan_get_ap_records(&number, ap_info));
+
+            ESP_LOGI(TAG, "=== Scan Done: Total %u APs found (showing %u) ===", ap_count, number);
+
+            for (int i = 0; (i < number) && (i < DEFAULT_SCAN_LIST_SIZE); i++) {
+                ESP_LOGI(TAG, "[%2d] SSID: %-25s | RSSI: %4d dBm | Ch: %2d",
+                         i + 1, ap_info[i].ssid, ap_info[i].rssi, ap_info[i].primary);
+                print_auth_mode(ap_info[i].authmode);
+            }
+
+            ESP_LOGI(TAG, "---------------------------------------------");
+        }
+    }
+}
+
+/* Wi-Fi 初始化與持續掃描設定 */
+static void wifi_continuous_scan(void)
+{
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    // 註冊事件處理器
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    // 建立 timer（但不馬上啟動，等 STA_START 事件）
+    const esp_timer_create_args_t timer_args = {
+        .callback = &scan_timer_callback,
+        .name = "scan_timer"
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &scan_timer));
+}
+
+void app_main(void)
+{
+    // 初始化 NVS
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+    ESP_LOGI(TAG, "Wi-Fi Continuous Scan Starting...");
+    wifi_continuous_scan();
+
+    // 讓 app_main 不結束
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
